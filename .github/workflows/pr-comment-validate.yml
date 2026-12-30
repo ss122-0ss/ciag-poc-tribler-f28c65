@@ -57,6 +57,7 @@ jobs:
         id: sha_share_step
         run: echo "actual_pull_head=${{ env.actual_pull_head }}" >> "$GITHUB_OUTPUT"
       - name: Set commit pending status
+        if: false
         uses: guibranco/github-status-action-v2@v1.1.14
         with:
           authToken: ${{secrets.COMMIT_STATUS_TOKEN}}
