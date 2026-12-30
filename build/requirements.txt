@@ -1,0 +1,6 @@
+-r ../requirements.txt
+
+cx_Freeze
+
+setuptools
+requests

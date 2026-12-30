@@ -1,0 +1,246 @@
+name: Build
+on: workflow_dispatch
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-26-intel
+            architecture: x64
+          - os: macos-26
+            architecture: arm64
+          - os: ubuntu-22.04
+            architecture: x64
+          - os: ubuntu-latest
+            architecture: aarch64
+          - os: ubuntu-24.04
+            architecture: x64
+          - os: windows-latest
+            architecture: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+
+      ########################################
+      # NSIS installer (Windows, always x86) #
+      ########################################
+      - name: Install NSIS
+        if: matrix.os == 'windows-latest'
+        run: |
+          Invoke-WebRequest -UserAgent "Wget" -Uri https://sourceforge.net/projects/nsis/files/NSIS%203/3.12/nsis-3.12.zip/download -OutFile C:\WINDOWS\Temp\nsis-3.12.zip
+          Expand-Archive -LiteralPath "C:\WINDOWS\Temp\nsis-3.12.zip" -DestinationPath "C:\WINDOWS\Temp\unzip-nsis-3.12"
+          Move-Item -Path "C:\WINDOWS\Temp\unzip-nsis-3.12\nsis-3.12" -Destination "C:\Program Files (x86)\NSIS"
+      - name: Check out SimpleFC repository (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/checkout@v6
+        with:
+          repository: mazinsw/SimpleFC
+      - name: Build SimpleFC NSIS Plugin (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          copy "bin\x86-unicode\SimpleFC.dll" "C:\Program Files (x86)\NSIS\Plugins\x86-unicode\SimpleFC.dll"
+      - name: Check out nsProcess repository (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/checkout@v6
+        with:
+          repository: simdsoft/nsProcess
+          submodules: 'true'
+      - name: Add msbuild to PATH (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: microsoft/setup-msbuild@v2
+      - name: Build nsProcess NSIS Plugin (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          cd nsProcess
+          msbuild nsProcess.vcxproj /p:PlatformToolset=v143 /p:Configuration="Release UNICODE"
+          copy "Release UNICODE\nsProcess.dll" "C:\Program Files (x86)\NSIS\Plugins\x86-unicode\nsProcess.dll"
+          cd ../Include
+          New-Item -ItemType Directory -Force -Path "C:\Program Files (x86)\NSIS\Include"
+          copy nsProcess.nsh "C:\Program Files (x86)\NSIS\Include\nsProcess.nsh"
+
+      #######################
+      # Package preparation #
+      #######################
+      - name: Check-out repository
+        uses: actions/checkout@v6
+        with:
+          submodules: 'true'
+          fetch-tags: 'true'
+      - name: Remove test files
+        shell: bash
+        run: |
+          rm -rf doc
+          rm -rf scripts
+
+          rm src/run_unit_tests.py
+          rm -rf src/tribler/test_integration
+          rm -rf src/tribler/test_unit
+
+          rm -rf pyipv8/.github
+          rm pyipv8/.gitignore
+          rm pyipv8/.gitmodules
+          rm pyipv8/.readthedocs.yaml
+          rm pyipv8/.ruff.toml
+          rm pyipv8/*.md
+          rm pyipv8/*.ini
+          rm pyipv8/create_test_coverage_report.py
+          rm pyipv8/github_increment_version.py
+          rm pyipv8/run_all_tests.py
+          rm pyipv8/setup.py
+          rm -rf pyipv8/doc
+          rm -rf pyipv8/scripts
+          rm -rf pyipv8/stresstest
+          rm -rf pyipv8/systemd
+          rm -rf pyipv8/ipv8/test
+      - name: Setup Python ${{ matrix.architecture }}
+        if: matrix.architecture != 'aarch64'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+          cache: 'pip'
+          cache-dependency-path: |
+            **/build/requirements.txt
+      - name: Install Dependencies
+        if: matrix.architecture != 'aarch64'
+        run: |
+          pip install --upgrade -r build/requirements.txt
+      - name: Stamp release
+        shell: python
+        env:
+          GITHUB_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          import fileinput, os
+          with fileinput.input('src/tribler/ui/src/pages/Settings/Versions.tsx', inplace=True) as file:
+            for line in file:
+              new_line = line.replace('<Label key="version_build_stamp"></Label>',
+                                      f'<Label key="version_build_stamp">build #{os.getenv("GITHUB_BUILD_NUMBER")}</Label>')
+              print(new_line, end='')
+      - name: Setup npm
+        uses: actions/setup-node@v6
+      - name: Build npm
+        shell: bash
+        run: |
+          cd src/tribler/ui/
+          npm install
+          npm run build
+          rm -rf node_modules
+      - name: Determine release tag
+        shell: bash
+        run: |
+          git fetch --no-tags origin 'refs/tags/v*:refs/tags/v*'
+          git for-each-ref --count=1 --sort=-creatordate --format '%(refname)' refs/tags > raw_tag.txt
+          GITHUB_TAG=$(git name-rev --tags --name-only $(cat raw_tag.txt))
+          echo "GITHUB_TAG=${GITHUB_TAG#v}" >> $GITHUB_ENV
+
+      #####################
+      # Individual builds #
+      #####################
+      - name: Build Executables (Ubuntu x64)
+        if: matrix.os == 'ubuntu-22.04' && matrix.architecture == 'x64'
+        run: |
+          sudo apt-get update -q -y
+          sudo apt-get install -y --allow-downgrades alien devscripts fakeroot gir1.2-gtk-3.0 libgirepository1.0-dev rpm
+          ./build/debian/makedist_debian.sh
+          
+          cd build/debian
+          sudo apt-get install -y --fix-broken ./tribler_${GITHUB_TAG}_all.deb
+          timeout 10s tribler -s || true
+          cat /tmp/*tribler*.log
+          
+          mv tribler_${GITHUB_TAG}_all.deb tribler_${GITHUB_TAG}_${{ matrix.architecture }}.deb
+
+      - name: Setup latest Alpine Linux (Alpine musl x86_64)
+        if: matrix.os == 'ubuntu-24.04' && matrix.architecture == 'x64'
+        uses: jirutka/setup-alpine@v1
+        id: alpine-target
+        with:
+          shell-name: alpine-x86_64.sh
+          arch: x86_64
+          branch: v3.23
+          packages: python3-dev py3-pip py3-gobject3 py3-lz4 build-base abuild doas sudo shadow-login cmake protobuf-dev pkgconf git
+
+      - name: Build musl Executables (Alpine musl x86_64)
+        if: matrix.os == 'ubuntu-24.04' && matrix.architecture == 'x64'
+        env:
+          GITHUB_BUILD_NUMBER: ${{ github.run_number }}
+        shell: alpine-x86_64.sh {0}
+        run: |
+          python3 -m venv ./.venv --system-site-packages
+          . ./.venv/bin/activate 
+          python3 -m pip install -r build/requirements.txt
+          python3 build/setup.py build
+          
+          cd build/alpine
+          ./build.sh
+          
+          cp /home/runner/packages/build/x86_64/tribler-*.apk .
+      - name: Move musl artifact (Alpine musl x86_64)
+        if: matrix.os == 'ubuntu-24.04' && matrix.architecture == 'x64'
+        run: |
+          mkdir -p dist
+          mv ${{ steps.alpine-target.outputs.root-path }}/home/runner/work/tribler/tribler/build/alpine/tribler-*.apk ./dist/
+          cd dist
+          for x in *.apk; do
+            mv -- "$x" "${x%.apk}.x86_64.apk"
+          done
+
+      - name: Build Executables (Ubuntu aarch64)
+        if: matrix.os == 'ubuntu-latest' && matrix.architecture == 'aarch64'
+        uses: uraimo/run-on-arch-action@v3
+        id: run_ubuntu_aarch64
+        with:
+          arch: ${{ matrix.architecture }}
+          distro: ubuntu22.04
+          githubToken: ${{ github.token }}
+          dockerRunArgs: |
+            --volume "${PWD}:/tribler"
+          env: |
+            GITHUB_TAG: ${{ env.GITHUB_TAG }}
+            BUILDKIT_DOCKERFILE_CHECK: skip=FromPlatformFlagConstDisallowed
+          shell: /bin/sh
+          install: |
+            apt-get update -q -y
+            apt-get install -q -y software-properties-common
+            add-apt-repository -u ppa:deadsnakes/ppa
+            apt-get install -q -y curl debhelper devscripts gir1.2-gtk-4.0 libgirepository1.0-dev python3.12-dev libcairo2-dev
+          run: |
+            curl -sSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
+            python3.12 get-pip.py
+            python3.12 -m pip install --upgrade -r /tribler/build/requirements.txt
+            python3.12 -m pip install meson ninja
+
+            cd /tribler
+            export PATH="/usr/local/bin:$PATH"
+            unlink /usr/bin/python3
+            ln -s $(echo "`which python3.12`") /usr/bin/python3
+            ./build/debian/makedist_debian.sh
+
+            cd build/debian
+            apt-get install -y --fix-broken ./tribler_${GITHUB_TAG}_all.deb
+            timeout 10s tribler -s || true
+            cat /tmp/*tribler*.log
+            
+            mv tribler_${GITHUB_TAG}_all.deb tribler_${GITHUB_TAG}_${{ matrix.architecture }}.deb
+
+      - name: Build Executables (MacOS)
+        if: startsWith(matrix.os, 'macos-26')
+        run: |
+          ./build/mac/makedist_macos.sh
+
+      - name: Build Executables (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          ./build/win/makedist_win.bat
+
+      ################################
+      # Cleanup and artifact uploads #
+      ################################
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ runner.os }} ${{ matrix.architecture }} Build
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            build/debian/*.deb
+            dist/*.apk
